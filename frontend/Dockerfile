@@ -13,7 +13,7 @@ COPY frontend ./frontend
 WORKDIR /srv/frontend
 RUN pnpm exec quasar build
 
-FROM nginx:1.29-alpine
+FROM nginx:1.31-alpine
 COPY --from=builder /srv/frontend/dist/spa /usr/share/nginx/html
 COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
 EXPOSE 80

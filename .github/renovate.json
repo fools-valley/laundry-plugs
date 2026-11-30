@@ -14,7 +14,6 @@
   "internalChecksFilter": "strict",
   "prCreation": "approval",
   "packageRules": [
-    { "matchPackageNames": ["actions/setup-node"], "allowedVersions": "^4.0.0" },
     { "matchPackageNames": ["node"], "allowedVersions": "^26.0.0" },
     { "matchPackageNames": ["typescript"], "allowedVersions": "^6.0.0" },
     { "matchManagers": ["github-actions"], "matchDepNames": ["node"], "allowedVersions": "^26.0.0" },

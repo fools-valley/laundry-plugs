@@ -18,7 +18,7 @@ services:
         window: 120s
 
   postgres:
-    image: postgres:18.4-alpine3.22
+    image: postgres:18.7-alpine3.24
     environment:
       POSTGRES_DB: laundry_plugs
       POSTGRES_USER: laundry_plugs
