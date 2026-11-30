@@ -3,7 +3,7 @@ import { checkOutages, watchedHouses, type Outage } from './outage-detection';
 import { callTelegram } from '../telegram/telegram-api';
 import { findChatIdsByUsername } from '../telegram/telegram-notifications';
 
-const outageRecipients = ['AlexDaniel_42', 'almarquesmusic'];
+const outageRecipients = ['AlexDaniel_42', 'almarquesmusic', 'chriswray'];
 const outageCheckMilliseconds = 10_000;
 const clockFormat = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Lisbon', hour: '2-digit', minute: '2-digit' });
 const dayFormat = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Lisbon', day: 'numeric', month: 'short' });
