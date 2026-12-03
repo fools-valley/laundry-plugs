@@ -50,7 +50,11 @@ export async function listPlugStatuses() {
       latestReadings: { columns: { powerWatts: true }, orderBy: { createdAt: 'desc' }, limit: 1 },
       notifications: {
         columns: { telegramChatId: true, telegramUser: true },
-        where: { notifiedAt: { isNull: true }, cancelledAt: { isNull: true } },
+        where: {
+          notifiedAt: { isNull: true },
+          cancelledAt: { isNull: true },
+          RAW: (notification) => gte(notification.createdAt, sql`now() - interval '48 hours'`),
+        },
         orderBy: { createdAt: 'asc' },
       },
       readings: {
