@@ -56,6 +56,8 @@ function getCardEdges(locations: string[]) {
 const cardEdges = computed(() => getCardEdges(plugs.value?.map((plug) => getPlugLocation(plug.identifier)) ?? []));
 const placeholderEdges = computed(() => getCardEdges(Array.from({ length: expectedPlugCount }, () => '')));
 
+const dayOffset = ref(0);
+
 const queryClient = useQueryClient();
 const statuses = computed(() => plugs.value?.map((plug) => `${plug.identifier}:${plug.status}`).join(' ') ?? '');
 watch(statuses, (current, previous) => {
@@ -92,8 +94,8 @@ watch(statuses, (current, previous) => {
       </div>
     </section>
 
-    <PlugHistory :identifiers="identifiers" />
-    <PlugPowerChart :plugs="plugs ?? []" />
+    <PlugHistory v-model:day-offset="dayOffset" :identifiers="identifiers" />
+    <PlugPowerChart v-model:day-offset="dayOffset" :plugs="plugs ?? []" />
   </div>
 </template>
 

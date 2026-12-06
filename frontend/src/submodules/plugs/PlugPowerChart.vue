@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { keepPreviousData, useQuery } from '@tanstack/vue-query';
-import { computed, ref, useTemplateRef, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue';
 import { useQuasar } from 'quasar';
 import { api, type PlugStatus } from '../api/api-client';
 import { now } from '../base/now';
@@ -36,7 +36,7 @@ function findInterestingIdentifier(plugs: PlugStatus[]) {
 }
 
 const chosenIdentifier = ref('');
-const dayOffset = ref(0);
+const dayOffset = defineModel<number>('dayOffset', { required: true });
 const identifiers = computed(() => props.plugs.map((plug) => plug.identifier));
 const labels = computed(() => getPlugLabels(identifiers.value));
 const identifier = computed(() =>
@@ -280,10 +280,44 @@ const hovered = computed(() => {
     ),
   };
 });
+
+const sectionElement = useTemplateRef<HTMLElement>('sectionElement');
+let stopKeepingInPlace: (() => void) | undefined;
+
+// A new day also reflows the usage history above, so the chart stays where the reader clicked until the page settles
+// or the reader scrolls on their own; browsers without scroll anchoring would otherwise jump.
+function keepInPlace() {
+  stopKeepingInPlace?.();
+  const anchor = sectionElement.value;
+  if (!anchor) return;
+  const top = anchor.getBoundingClientRect().top;
+  const resizeObserver = new ResizeObserver(() => window.scrollBy(0, anchor.getBoundingClientRect().top - top));
+  resizeObserver.observe(document.documentElement);
+  const userEvents = ['wheel', 'touchstart', 'keydown'];
+  const timeout = setTimeout(stop, 3000);
+  function stop() {
+    resizeObserver.disconnect();
+    clearTimeout(timeout);
+    for (const userEvent of userEvents) removeEventListener(userEvent, stop);
+    stopKeepingInPlace = undefined;
+  }
+  for (const userEvent of userEvents) addEventListener(userEvent, stop, { passive: true });
+  stopKeepingInPlace = stop;
+}
+
+onBeforeUnmount(() => {
+  stopKeepingInPlace?.();
+  stopAnimation();
+});
+
+function moveDay(direction: number) {
+  keepInPlace();
+  dayOffset.value = Math.max(dayOffset.value + direction, 0);
+}
 </script>
 
 <template>
-  <section aria-labelledby="charts-title">
+  <section ref="sectionElement" aria-labelledby="charts-title">
     <div class="row items-end justify-between gap-md q-mb-lg">
       <div>
         <div class="section-label">003 / data for nerds</div>
@@ -291,8 +325,8 @@ const hovered = computed(() => {
         <div class="text-muted">all logged data</div>
       </div>
       <div class="row gap-sm">
-        <q-btn outline square no-caps label="previous day" @click="dayOffset++" />
-        <q-btn outline square no-caps label="next day" :disable="dayOffset === 0" @click="dayOffset--" />
+        <q-btn outline square no-caps label="previous day" @click="moveDay(1)" />
+        <q-btn outline square no-caps label="next day" :disable="dayOffset === 0" @click="moveDay(-1)" />
       </div>
     </div>
 

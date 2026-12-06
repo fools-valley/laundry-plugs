@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { keepPreviousData, useQuery } from '@tanstack/vue-query';
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 import { api, type UsageDay } from '../api/api-client';
 import { now } from '../base/now';
 import { getPlugLabels } from './plug-labels';
@@ -10,14 +10,16 @@ const props = defineProps<{ identifiers: string[] }>();
 const dateKeyFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Lisbon', dateStyle: 'short' });
 const weekdayFormat = new Intl.DateTimeFormat('en-GB', { weekday: 'short', timeZone: 'UTC' });
 const dayFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
-const weekOffset = ref(0);
-const selectedDate = ref('');
+const dayMilliseconds = 24 * 60 * 60 * 1000;
+const dayOffset = defineModel<number>('dayOffset', { required: true });
+const weekOffset = computed(() => Math.floor(dayOffset.value / 7));
 const today = computed(() => dateKeyFormat.format(now.value));
-const ending = computed(() => {
-  const day = new Date(today.value);
-  day.setUTCDate(day.getUTCDate() - weekOffset.value * 7);
-  return day.toISOString().slice(0, 10);
-});
+const ending = computed(() =>
+  new Date(Date.parse(today.value) - weekOffset.value * 7 * dayMilliseconds).toISOString().slice(0, 10)
+);
+const selectedDate = computed(() =>
+  new Date(Date.parse(today.value) - dayOffset.value * dayMilliseconds).toISOString().slice(0, 10)
+);
 
 const { data, isPending, isPlaceholderData, isError } = useQuery({
   queryKey: ['plug-usage', ending] as const,
@@ -44,17 +46,15 @@ const labels = computed(() =>
     ...days.value.flatMap((day) => [...day.uses, ...day.energyByPlug].map((entry) => entry.identifier)),
   ])
 );
-const selectedDay = computed(
-  () =>
-    days.value.find((day) => day.date === selectedDate.value) ??
-    days.value.findLast((day) => day.uses.length) ??
-    days.value.at(-1)
-);
+const selectedDay = computed(() => days.value.find((day) => day.date === selectedDate.value) ?? days.value.at(-1));
 const peakUses = computed(() => Math.max(1, ...days.value.map((day) => day.uses.length)));
 
 function moveWeek(direction: number) {
-  selectedDate.value = '';
-  weekOffset.value += direction;
+  dayOffset.value = Math.max(dayOffset.value + direction * 7, 0);
+}
+
+function selectDay(date: string) {
+  dayOffset.value = Math.round((Date.parse(today.value) - Date.parse(date)) / dayMilliseconds);
 }
 </script>
 
@@ -83,7 +83,7 @@ function moveWeek(direction: number) {
           :disabled="isPending"
           :aria-pressed="day.date === selectedDay.date"
           :aria-label="`${dayFormat.format(new Date(day.date))}, ${day.uses.length} ${day.uses.length === 1 ? 'cycle' : 'cycles'}`"
-          @click="selectedDate = day.date"
+          @click="selectDay(day.date)"
         >
           <span>{{ weekdayFormat.format(new Date(day.date)).toLowerCase() }}</span>
           <span class="bar-track" aria-hidden="true">
