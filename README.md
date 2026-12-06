@@ -46,6 +46,8 @@ curl -X POST https://fools.alexdaniel.org/api/plugs/old-house-washer-1/readings 
 
 `GET /api/plugs/usage?ending=YYYY-MM-DD` returns seven days of completed usage ranges through the requested date, with the energy each cycle used and each day's total across all plugs. Energy comes from the rises in each plug's `aenergy.total` counter; a drop, such as a counter reset, counts as zero. Cycles are grouped by the day they ended in mainland Portugal. The website shows daily counts, the selected day's total energy, and each cycle's start and end times and energy.
 
+`GET /api/plugs/:identifier/power?date=YYYY-MM-DD` returns every reading's power draw for one plug from midnight to midnight in mainland Portugal, with the day's bounds and the stretches the plug saw activity. The website draws them as a line chart with active stretches shaded, one machine and one day at a time.
+
 ## Telegram
 
 Each plug reserves one Telegram message with just its display name as soon as its script starts without a saved message, saves the message ID, and edits that message in place when its status is ready. The destination is configured outside the repository: the scripts in `shelly/` carry placeholders, and the real chat and topic IDs live in the private copies of the scripts and in the API env secret.

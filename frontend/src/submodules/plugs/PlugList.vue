@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query';
 import { api } from '../api/api-client';
 import PlugCard from './PlugCard.vue';
 import PlugHistory from './PlugHistory.vue';
+import PlugPowerChart from './PlugPowerChart.vue';
 import { getPlugLabels, getPlugLocation } from './plug-labels';
 
 const expectedPlugCount = 6;
@@ -92,6 +93,7 @@ watch(statuses, (current, previous) => {
     </section>
 
     <PlugHistory :identifiers="identifiers" />
+    <PlugPowerChart :identifiers="identifiers" />
   </div>
 </template>
 

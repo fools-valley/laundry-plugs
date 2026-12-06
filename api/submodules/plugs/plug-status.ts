@@ -1,7 +1,11 @@
-import { between, eq, gte, ne, sql } from 'drizzle-orm';
+import { and, between, eq, gte, lt, ne, sql } from 'drizzle-orm';
 import { db, plugInPlugs, readingInPlugs, type Reading } from '@laundry-plugs/database/src/db';
+import { determinePlugRestart, type Outage } from '../outages/outage-detection';
 
 const minuteMilliseconds = 60 * 1000;
+const hourMilliseconds = 60 * minuteMilliseconds;
+// Plugs report every minute, so a longer silence means missed readings and the power lines break instead of bridging it.
+const missedReadingMilliseconds = 2.5 * minuteMilliseconds;
 export const cyclePauseMilliseconds = 3 * minuteMilliseconds;
 const minimumCycleMilliseconds = 3 * minuteMilliseconds;
 export const offlineAfterMilliseconds = 5 * minuteMilliseconds;
@@ -187,4 +191,92 @@ export async function listPlugUsage(ending: string) {
         first.startedAt.localeCompare(second.startedAt)
     );
   return { days };
+}
+
+export async function listPlugPower(identifier: string, date: string) {
+  const [day] = await db.execute<{ startsAt: string; endsAt: string }>(
+    sql`select (${date}::date::timestamp AT TIME ZONE 'Europe/Lisbon')::text as "startsAt", ((${date}::date + 1)::timestamp AT TIME ZONE 'Europe/Lisbon')::text as "endsAt"`
+  );
+  if (!day) throw new Error(`Could not find the bounds of ${date}`);
+  const startsAt = Date.parse(day.startsAt);
+  const endsAt = Date.parse(day.endsAt);
+  // Activity ages reach up to 999 seconds, so readings just after midnight can describe the end of the day.
+  const readings = await db
+    .select({
+      createdAt: readingInPlugs.createdAt,
+      powerWatts: readingInPlugs.powerWatts,
+      powerActivity: readingInPlugs.powerActivity,
+      energyTotalWattHours: readingInPlugs.energyTotalWattHours,
+      uptimeSeconds: readingInPlugs.uptimeSeconds,
+    })
+    .from(readingInPlugs)
+    .innerJoin(plugInPlugs, eq(plugInPlugs.id, readingInPlugs.plugId))
+    .where(
+      and(
+        eq(plugInPlugs.identifier, identifier),
+        gte(
+          readingInPlugs.createdAt,
+          sql`${day.startsAt}::timestamptz - ${offlineAfterMilliseconds} * interval '1 millisecond'`
+        ),
+        lt(readingInPlugs.createdAt, sql`${day.endsAt}::timestamptz + interval '1000 seconds'`)
+      )
+    )
+    .orderBy(readingInPlugs.createdAt);
+
+  const powerReadings = [];
+  const offlinePeriods: { startedAt: string; endedAt: string; cause: Outage['cause'] }[] = [];
+  let previousReading: (typeof readings)[number] | undefined;
+  let previousAt = startsAt - offlineAfterMilliseconds;
+  for (const reading of readings) {
+    const at = Date.parse(reading.createdAt);
+    const elapsedMilliseconds = at - previousAt;
+    const previousEnergy = previousReading?.energyTotalWattHours ?? null;
+    // The energy counter is cumulative, so its rise between two readings gives the true average power in between.
+    const energyWattHours =
+      previousEnergy === null || reading.energyTotalWattHours === null
+        ? -1
+        : reading.energyTotalWattHours - previousEnergy;
+    const isContinuous =
+      previousReading !== undefined &&
+      elapsedMilliseconds > 0 &&
+      elapsedMilliseconds <= missedReadingMilliseconds &&
+      energyWattHours >= 0;
+    powerReadings.push({
+      at: new Date(at).toISOString(),
+      powerWatts: reading.powerWatts,
+      averagePowerWatts: isContinuous ? energyWattHours / (elapsedMilliseconds / hourMilliseconds) : null,
+    });
+    if (elapsedMilliseconds > offlineAfterMilliseconds) {
+      const { restarted } = determinePlugRestart(new Date(previousAt).toISOString(), previousEnergy, reading);
+      offlinePeriods.push({
+        startedAt: new Date(previousAt).toISOString(),
+        endedAt: new Date(at).toISOString(),
+        cause: restarted === null ? null : restarted ? 'power_cut' : 'network_outage',
+      });
+    }
+    previousReading = reading;
+    previousAt = at;
+  }
+  const knownUntil = Math.min(Date.now(), endsAt + offlineAfterMilliseconds);
+  if (knownUntil - previousAt > offlineAfterMilliseconds)
+    offlinePeriods.push({
+      startedAt: new Date(previousAt).toISOString(),
+      endedAt: new Date(knownUntil).toISOString(),
+      cause: null,
+    });
+
+  const readingTimes = readings.map((reading) => Date.parse(reading.createdAt));
+  // One reading on each side of the day lets the lines run to its edges.
+  const firstIndex = Math.max(readingTimes.findIndex((at) => at >= startsAt) - 1, 0);
+  const afterLastIndex = readingTimes.findIndex((at) => at >= endsAt);
+  return {
+    startsAt: new Date(startsAt).toISOString(),
+    endsAt: new Date(endsAt).toISOString(),
+    readings: powerReadings.slice(firstIndex, afterLastIndex === -1 ? undefined : afterLastIndex + 1),
+    activePeriods: findCycles(readings).map((cycle) => ({
+      startedAt: new Date(cycle.startedAt).toISOString(),
+      endedAt: new Date(cycle.endedAt).toISOString(),
+    })),
+    offlinePeriods,
+  };
 }

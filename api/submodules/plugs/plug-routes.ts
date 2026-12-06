@@ -9,7 +9,7 @@ import {
   shellySwitchStatusSchema,
   plugReadingHeadersSchema,
 } from './plug-readings';
-import { listPlugStatuses, listPlugUsage } from './plug-status';
+import { listPlugPower, listPlugStatuses, listPlugUsage } from './plug-status';
 import { refreshMachineMenusOnStatusChange } from '../telegram/telegram-machine-menus';
 import { sendNotifications } from '../telegram/telegram-notifications';
 
@@ -22,6 +22,15 @@ export const plugRoutes = new Hono()
       z.object({ ending: z.iso.date().refine((date) => date >= '2000-01-07' && date <= '9999-12-30') })
     ),
     async (c) => c.json(await listPlugUsage(c.req.valid('query').ending))
+  )
+  .get(
+    '/:identifier/power',
+    zValidator('param', z.object({ identifier: plugIdentifierSchema })),
+    zValidator(
+      'query',
+      z.object({ date: z.iso.date().refine((date) => date >= '2000-01-01' && date <= '9999-12-30') })
+    ),
+    async (c) => c.json(await listPlugPower(c.req.valid('param').identifier, c.req.valid('query').date))
   )
   .post(
     '/:identifier/readings',

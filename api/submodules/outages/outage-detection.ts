@@ -50,36 +50,45 @@ async function detectOutage(house: string, identifiers: string[]) {
   return outage;
 }
 
+type RestartReading = { createdAt: string; uptimeSeconds: number | null; energyTotalWattHours: number | null };
+
+export function determinePlugRestart(lastSeenAt: string, energyBefore: number | null, readingAfter: RestartReading) {
+  if (readingAfter.uptimeSeconds !== null) {
+    const bootedAt = Date.parse(readingAfter.createdAt) - readingAfter.uptimeSeconds * 1000;
+    return { restarted: bootedAt > Date.parse(lastSeenAt), bootedAt };
+  }
+  const energyAfter = readingAfter.energyTotalWattHours;
+  // Older scripts send no uptime, but a restart loses the energy the counter had not saved yet.
+  if (energyBefore === null || energyAfter === null || energyBefore === energyAfter)
+    return { restarted: null, bootedAt: null };
+  return { restarted: energyAfter < energyBefore, bootedAt: null };
+}
+
 async function findPlugRestart(plugId: string, lastSeenAt: string) {
   const readingColumns = {
     createdAt: readingInPlugs.createdAt,
     uptimeSeconds: readingInPlugs.uptimeSeconds,
     energyTotalWattHours: readingInPlugs.energyTotalWattHours,
   };
-  const [firstReadingAfter] = await db
-    .select(readingColumns)
-    .from(readingInPlugs)
-    .where(and(eq(readingInPlugs.plugId, plugId), gt(readingInPlugs.createdAt, lastSeenAt)))
-    .orderBy(asc(readingInPlugs.createdAt))
-    .limit(1);
+  const [[firstReadingAfter], [lastReadingBefore]] = await Promise.all([
+    db
+      .select(readingColumns)
+      .from(readingInPlugs)
+      .where(and(eq(readingInPlugs.plugId, plugId), gt(readingInPlugs.createdAt, lastSeenAt)))
+      .orderBy(asc(readingInPlugs.createdAt))
+      .limit(1),
+    db
+      .select(readingColumns)
+      .from(readingInPlugs)
+      .where(and(eq(readingInPlugs.plugId, plugId), lte(readingInPlugs.createdAt, lastSeenAt)))
+      .orderBy(desc(readingInPlugs.createdAt))
+      .limit(1),
+  ]);
   if (!firstReadingAfter) return undefined;
-  const returnedAt = firstReadingAfter.createdAt;
-  if (firstReadingAfter.uptimeSeconds !== null) {
-    const bootedAt = Date.parse(returnedAt) - firstReadingAfter.uptimeSeconds * 1000;
-    return { returnedAt, restarted: bootedAt > Date.parse(lastSeenAt), bootedAt };
-  }
-  const [lastReadingBefore] = await db
-    .select(readingColumns)
-    .from(readingInPlugs)
-    .where(and(eq(readingInPlugs.plugId, plugId), lte(readingInPlugs.createdAt, lastSeenAt)))
-    .orderBy(desc(readingInPlugs.createdAt))
-    .limit(1);
-  const energyBefore = lastReadingBefore?.energyTotalWattHours ?? null;
-  const energyAfter = firstReadingAfter.energyTotalWattHours;
-  // Older scripts send no uptime, but a restart loses the energy the counter had not saved yet.
-  if (energyBefore === null || energyAfter === null || energyBefore === energyAfter)
-    return { returnedAt, restarted: null, bootedAt: null };
-  return { returnedAt, restarted: energyAfter < energyBefore, bootedAt: null };
+  return {
+    returnedAt: firstReadingAfter.createdAt,
+    ...determinePlugRestart(lastSeenAt, lastReadingBefore?.energyTotalWattHours ?? null, firstReadingAfter),
+  };
 }
 
 async function detectRestoration(outage: Outage, identifiers: string[]) {
