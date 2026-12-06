@@ -46,7 +46,7 @@ curl -X POST https://fools.alexdaniel.org/api/plugs/old-house-washer-1/readings 
 
 `GET /api/plugs/usage?ending=YYYY-MM-DD` returns seven days of completed usage ranges through the requested date, with the energy each cycle used and each day's total across all plugs. Energy comes from the rises in each plug's `aenergy.total` counter; a drop, such as a counter reset, counts as zero. Cycles are grouped by the day they ended in mainland Portugal. The website shows daily counts, the selected day's total energy, and each cycle's start and end times and energy.
 
-`GET /api/plugs/:identifier/power?date=YYYY-MM-DD` returns every reading's power draw for one plug from midnight to midnight in mainland Portugal, with the day's bounds and the stretches the plug saw activity. The website draws them as a line chart with active stretches shaded, one machine and one day at a time.
+`GET /api/plugs/:identifier/power?date=YYYY-MM-DD` returns one plug's readings from midnight to midnight in mainland Portugal, with the day's bounds, the stretches the plug saw activity, and the stretches it was offline. Each reading carries the power sampled when it was sent and the average power since the previous reading, taken from the rise of the energy counter; there is no average after missed readings or a counter reset. A gap of more than five minutes counts as offline, and its cause is decided like an outage: a plug that restarted during the gap lost power, one that kept running lost network, and otherwise the cause stays unknown. The website draws the average as a step line with solid grey reaching to each sampled value, shades time in use and stripes offline time by cause, one machine and one day at a time.
 
 ## Telegram
 

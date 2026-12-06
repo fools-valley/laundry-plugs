@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { keepPreviousData, useQuery } from '@tanstack/vue-query';
-import { computed, ref } from 'vue';
-import { api } from '../api/api-client';
+import { computed, ref, watch } from 'vue';
+import { api, type PlugStatus } from '../api/api-client';
 import { now } from '../base/now';
 import { getPlugLabels } from './plug-labels';
 
-const props = defineProps<{ identifiers: string[] }>();
+const props = defineProps<{ plugs: PlugStatus[] }>();
 
 const chartWidth = 1000;
 const chartHeight = 200;
@@ -18,11 +18,29 @@ const dayFormat = new Intl.DateTimeFormat('en-GB', {
 });
 const hourFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Lisbon' });
 
+function findInterestingIdentifier(plugs: PlugStatus[]) {
+  const runningPlug = plugs.find((plug) => plug.status === 'running');
+  let lastUsedPlug: PlugStatus | undefined;
+  for (const plug of plugs)
+    if (plug.lastUsedAt && (!lastUsedPlug?.lastUsedAt || plug.lastUsedAt > lastUsedPlug.lastUsedAt))
+      lastUsedPlug = plug;
+  return (runningPlug ?? lastUsedPlug ?? plugs[0])?.identifier ?? '';
+}
+
 const chosenIdentifier = ref('');
 const dayOffset = ref(0);
-const labels = computed(() => getPlugLabels(props.identifiers));
+const identifiers = computed(() => props.plugs.map((plug) => plug.identifier));
+const labels = computed(() => getPlugLabels(identifiers.value));
 const identifier = computed(() =>
-  props.identifiers.includes(chosenIdentifier.value) ? chosenIdentifier.value : (props.identifiers[0] ?? '')
+  identifiers.value.includes(chosenIdentifier.value) ? chosenIdentifier.value : (identifiers.value[0] ?? '')
+);
+// The first choice is made once, so refreshing statuses never switches the chart under the reader.
+watch(
+  () => props.plugs,
+  (plugs) => {
+    if (!chosenIdentifier.value) chosenIdentifier.value = findInterestingIdentifier(plugs);
+  },
+  { immediate: true }
 );
 const date = computed(() => {
   const day = new Date(dateKeyFormat.format(now.value));
@@ -55,8 +73,8 @@ const chart = computed(() => {
     10,
     ...data.value.readings.flatMap((reading) => [reading.powerWatts, reading.averagePowerWatts ?? 0])
   );
-  const toX = (at: string) => (((Date.parse(at) - startsAt) / duration) * chartWidth).toFixed(1);
-  const toY = (watts: number) => (chartHeight - (watts / peakWatts) * chartHeight).toFixed(1);
+  const toX = (at: string) => ((Date.parse(at) - startsAt) / duration) * chartWidth;
+  const toY = (watts: number) => chartHeight - (watts / peakWatts) * chartHeight;
   function toSpan(period: { startedAt: string; endedAt: string }) {
     const left = Math.max((Date.parse(period.startedAt) - startsAt) / duration, 0);
     const right = Math.min((Date.parse(period.endedAt) - startsAt) / duration, 1);
@@ -68,26 +86,33 @@ const chart = computed(() => {
     };
   }
 
-  let sampledPath = '';
   let averagePath = '';
-  let previousX: string | undefined;
+  const hazes = [];
+  let previousX: number | undefined;
   let previousHadAverage = false;
   for (const reading of data.value.readings) {
     const x = toX(reading.at);
-    const hasAverage = reading.averagePowerWatts !== null;
-    sampledPath += `${hasAverage ? 'L' : 'M'}${x},${toY(reading.powerWatts)}`;
-    if (reading.averagePowerWatts !== null && previousX !== undefined) {
-      const y = toY(reading.averagePowerWatts);
-      averagePath += `${previousHadAverage ? `V${y}` : `M${previousX},${y}`}H${x}`;
+    const average = previousX === undefined ? null : reading.averagePowerWatts;
+    if (average !== null && previousX !== undefined) {
+      const averageY = toY(average);
+      const sampledY = toY(reading.powerWatts);
+      averagePath += `${previousHadAverage ? `V${averageY.toFixed(1)}` : `M${previousX.toFixed(1)},${averageY.toFixed(1)}`}H${x.toFixed(1)}`;
+      if (Math.abs(sampledY - averageY) >= 0.5)
+        hazes.push({
+          x: previousX,
+          width: x - previousX,
+          y: Math.min(sampledY, averageY),
+          height: Math.abs(sampledY - averageY),
+        });
     }
     previousX = x;
-    previousHadAverage = hasAverage;
+    previousHadAverage = average !== null;
   }
 
   const offlinePeriods = data.value.offlinePeriods.map((period) => ({ ...toSpan(period), cause: period.cause }));
   return {
-    sampledPath,
     averagePath,
+    hazes,
     peakWatts,
     activePeriods: data.value.activePeriods.map(toSpan).filter((span) => span.isVisible),
     offlinePeriods: offlinePeriods.filter((span) => span.isVisible),
@@ -104,9 +129,9 @@ const chart = computed(() => {
   <section aria-labelledby="charts-title">
     <div class="row items-end justify-between gap-md q-mb-lg">
       <div>
-        <div class="section-label">003 / charts</div>
-        <h2 id="charts-title" class="display">power</h2>
-        <div class="text-muted">watts drawn through the day, active stretches shaded, offline ones hatched</div>
+        <div class="section-label">003 / data for nerds</div>
+        <h2 id="charts-title" class="display">charts</h2>
+        <div class="text-muted">all logged data</div>
       </div>
       <div class="row gap-sm">
         <q-btn outline square no-caps label="previous day" @click="dayOffset++" />
@@ -155,7 +180,15 @@ const chart = computed(() => {
             role="img"
             :aria-label="`power of ${labels.get(identifier)}, peaking at ${Math.round(chart.peakWatts)} watts`"
           >
-            <path class="sampled-line" :d="chart.sampledPath" />
+            <rect
+              v-for="haze in chart.hazes"
+              :key="haze.x"
+              :x="haze.x"
+              :y="haze.y"
+              :width="haze.width"
+              :height="haze.height"
+              class="haze"
+            />
             <path class="average-line" :d="chart.averagePath" />
           </svg>
           <span class="scale-label text-muted"><BasePower :watts="chart.peakWatts" /></span>
@@ -166,11 +199,10 @@ const chart = computed(() => {
           {{ hour.label }}
         </span>
       </div>
-      <p v-if="chart && !chart.sampledPath" class="text-muted">no readings this day.</p>
-      <ul v-else-if="chart" class="legend row gap-md text-muted">
-        <li><span class="swatch swatch--average" />average from the energy counter</li>
-        <li><span class="swatch swatch--sampled" />sampled each minute</li>
-        <li><span class="swatch active-period" />active</li>
+      <p v-if="chart && !data?.readings.length" class="text-muted">no readings this day.</p>
+      <ul v-else-if="chart" class="legend row gap-md">
+        <li><span class="swatch swatch--average" />average W</li>
+        <li><span class="swatch active-period" />in use</li>
         <li v-for="cause in chart.offlineCauses" :key="cause ?? 'unknown'">
           <span class="swatch" :class="`offline-period--${cause ?? 'unknown'}`" />{{
             offlineLabels[cause ?? 'unknown']
@@ -226,32 +258,27 @@ h3 {
 }
 
 .offline-period--power_cut {
-  background: repeating-linear-gradient(45deg, $rust 0 1.5px, transparent 1.5px 7px);
+  background: repeating-linear-gradient(45deg, mix($rust, $paper, 45%) 0 4px, transparent 4px 8px);
 }
 
 .offline-period--network_outage {
-  background: repeating-linear-gradient(-45deg, $ink 0 1px, transparent 1px 7px);
+  background: repeating-linear-gradient(-45deg, mix($ink, $paper, 30%) 0 4px, transparent 4px 8px);
 }
 
 .offline-period--unknown {
-  background: repeating-linear-gradient(-45deg, $muted-light 0 1px, transparent 1px 7px);
+  background: repeating-linear-gradient(45deg, mix($ink, $paper, 12%) 0 4px, transparent 4px 8px);
 }
 
-.sampled-line,
 .average-line {
   fill: none;
+  stroke: $ink;
+  stroke-width: 1.5px;
   stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
 }
 
-.sampled-line {
-  stroke: $muted-light;
-  stroke-width: 1px;
-}
-
-.average-line {
-  stroke: $ink;
-  stroke-width: 1.5px;
+.haze {
+  fill: rgba($ink, 0.22);
 }
 
 .legend {
@@ -274,18 +301,10 @@ h3 {
   border: 1px solid $muted-light;
 }
 
-.swatch--average,
-.swatch--sampled {
+.swatch--average {
   height: 0;
   border: 0;
-}
-
-.swatch--average {
   border-top: 1.5px solid $ink;
-}
-
-.swatch--sampled {
-  border-top: 1px solid $muted-light;
 }
 
 .scale-label {

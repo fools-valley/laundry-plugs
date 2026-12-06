@@ -93,7 +93,7 @@ watch(statuses, (current, previous) => {
     </section>
 
     <PlugHistory :identifiers="identifiers" />
-    <PlugPowerChart :identifiers="identifiers" />
+    <PlugPowerChart :plugs="plugs ?? []" />
   </div>
 </template>
 
