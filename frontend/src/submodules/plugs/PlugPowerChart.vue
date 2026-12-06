@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { keepPreviousData, useQuery } from '@tanstack/vue-query';
-import { computed, ref, watch } from 'vue';
+import { computed, ref, useTemplateRef, watch } from 'vue';
 import { api, type PlugStatus } from '../api/api-client';
 import { now } from '../base/now';
 import { getPlugLabels } from './plug-labels';
@@ -17,6 +17,10 @@ const dayFormat = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'UTC',
 });
 const hourFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Lisbon' });
+const hourMilliseconds = 60 * 60 * 1000;
+const maximumZoom = 32;
+const maximumAutomaticZoom = 8;
+const tickStepsHours = [6, 3, 2, 1, 0.5, 0.25, 1 / 6];
 
 function findInterestingIdentifier(plugs: PlugStatus[]) {
   const runningPlug = plugs.find((plug) => plug.status === 'running');
@@ -76,14 +80,9 @@ const chart = computed(() => {
   const toX = (at: string) => ((Date.parse(at) - startsAt) / duration) * chartWidth;
   const toY = (watts: number) => chartHeight - (watts / peakWatts) * chartHeight;
   function toSpan(period: { startedAt: string; endedAt: string }) {
-    const left = Math.max((Date.parse(period.startedAt) - startsAt) / duration, 0);
-    const right = Math.min((Date.parse(period.endedAt) - startsAt) / duration, 1);
-    return {
-      key: period.startedAt,
-      left: `${left * 100}%`,
-      width: `${(right - left) * 100}%`,
-      isVisible: right > left,
-    };
+    const start = Math.max((Date.parse(period.startedAt) - startsAt) / duration, 0);
+    const end = Math.min((Date.parse(period.endedAt) - startsAt) / duration, 1);
+    return { key: period.startedAt, start, end, isVisible: end > start };
   }
 
   let averagePath = '';
@@ -111,16 +110,125 @@ const chart = computed(() => {
 
   const offlinePeriods = data.value.offlinePeriods.map((period) => ({ ...toSpan(period), cause: period.cause }));
   return {
+    startsAt,
+    duration,
+    readingTimes: data.value.readings.map((reading) => Date.parse(reading.at)),
     averagePath,
     hazes,
     peakWatts,
     activePeriods: data.value.activePeriods.map(toSpan).filter((span) => span.isVisible),
     offlinePeriods: offlinePeriods.filter((span) => span.isVisible),
     offlineCauses: new Set(offlinePeriods.filter((span) => span.isVisible).map((span) => span.cause)),
-    hours: [0, 0.25, 0.5, 0.75, 1].map((fraction) => ({
-      fraction,
-      label: fraction === 1 ? '24:00' : hourFormat.format(startsAt + fraction * duration),
-    })),
+  };
+});
+
+const zoom = ref(1);
+const viewStart = ref(0);
+let hasZoomedAutomatically = false;
+
+function showView(nextZoom: number, center: number) {
+  zoom.value = Math.min(Math.max(nextZoom, 1), maximumZoom);
+  viewStart.value = Math.min(Math.max(center - 0.5 / zoom.value, 0), 1 - 1 / zoom.value);
+}
+
+function zoomBy(factor: number) {
+  showView(zoom.value * factor, viewStart.value + 0.5 / zoom.value);
+}
+
+function toViewFraction(fraction: number) {
+  return (fraction - viewStart.value) * zoom.value;
+}
+
+function getSpanStyle(span: { start: number; end: number }) {
+  return { left: `${toViewFraction(span.start) * 100}%`, width: `${(span.end - span.start) * zoom.value * 100}%` };
+}
+
+// Only the first chart frames the time in use; afterwards the reader's own zoom and position stay put.
+watch(chart, (currentChart) => {
+  if (hasZoomedAutomatically || !currentChart || isPlaceholderData.value) return;
+  hasZoomedAutomatically = true;
+  if (!currentChart.activePeriods.length) return;
+  const start = Math.min(...currentChart.activePeriods.map((span) => span.start));
+  const end = Math.max(...currentChart.activePeriods.map((span) => span.end));
+  let nextZoom = 1;
+  while (nextZoom < maximumAutomaticZoom && 1 / (nextZoom * 2) >= (end - start) * 1.2) nextZoom *= 2;
+  showView(nextZoom, (start + end) / 2);
+});
+
+const viewBox = computed(() => `${viewStart.value * chartWidth} 0 ${chartWidth / zoom.value} ${chartHeight}`);
+
+const hours = computed(() => {
+  if (!chart.value) return [];
+  const { startsAt, duration } = chart.value;
+  const visibleHours = duration / hourMilliseconds / zoom.value;
+  const stepHours = tickStepsHours.find((step) => visibleHours / step >= 4) ?? tickStepsHours.at(-1) ?? 1;
+  const ticks = [];
+  for (let elapsedHours = 0; elapsedHours * hourMilliseconds <= duration; elapsedHours += stepHours) {
+    const position = toViewFraction((elapsedHours * hourMilliseconds) / duration);
+    if (position < -0.001 || position > 1.001) continue;
+    const at = startsAt + elapsedHours * hourMilliseconds;
+    ticks.push({
+      key: elapsedHours,
+      left: `${position * 100}%`,
+      alignment: position < 0.05 ? 'start' : position > 0.95 ? 'end' : 'center',
+      label: at >= startsAt + duration ? '24:00' : hourFormat.format(at),
+    });
+  }
+  return ticks;
+});
+
+const chartElement = useTemplateRef<HTMLElement>('chartElement');
+const hoverFraction = ref<number>();
+const drag = ref<{ pointerId: number; clientX: number; viewStart: number; hasMoved: boolean }>();
+
+function trackPointer(event: PointerEvent) {
+  const bounds = chartElement.value?.getBoundingClientRect();
+  if (!bounds) return;
+  const currentDrag = drag.value;
+  if (currentDrag?.pointerId === event.pointerId) {
+    const movedPixels = event.clientX - currentDrag.clientX;
+    if (Math.abs(movedPixels) > 4) currentDrag.hasMoved = true;
+    if (currentDrag.hasMoved) {
+      viewStart.value = Math.min(
+        Math.max(currentDrag.viewStart - movedPixels / bounds.width / zoom.value, 0),
+        1 - 1 / zoom.value
+      );
+      hoverFraction.value = undefined;
+      return;
+    }
+  }
+  hoverFraction.value = Math.min(Math.max((event.clientX - bounds.left) / bounds.width, 0), 1);
+}
+
+function startDrag(event: PointerEvent) {
+  chartElement.value?.setPointerCapture(event.pointerId);
+  drag.value = { pointerId: event.pointerId, clientX: event.clientX, viewStart: viewStart.value, hasMoved: false };
+  trackPointer(event);
+}
+
+function endDrag(event: PointerEvent) {
+  if (drag.value?.hasMoved && event.pointerType === 'mouse') trackPointer(event);
+  drag.value = undefined;
+}
+
+// Taps on touch screens keep their readout until the next tap; only a mouse leaving the chart clears it.
+function forgetPointer(event: PointerEvent) {
+  if (event.pointerType === 'mouse' && !drag.value) hoverFraction.value = undefined;
+}
+
+const hovered = computed(() => {
+  const fraction = hoverFraction.value;
+  if (!chart.value || !data.value || fraction === undefined) return;
+  const at = chart.value.startsAt + (viewStart.value + fraction / zoom.value) * chart.value.duration;
+  const index = chart.value.readingTimes.findIndex((readingAt) => readingAt >= at);
+  return {
+    left: `${fraction * 100}%`,
+    isFlipped: fraction > 0.5,
+    at: new Date(at).toISOString(),
+    reading: data.value.readings[index],
+    offlinePeriod: data.value.offlinePeriods.find(
+      (period) => Date.parse(period.startedAt) <= at && at < Date.parse(period.endedAt)
+    ),
   };
 });
 </script>
@@ -154,28 +262,49 @@ const chart = computed(() => {
       />
     </div>
 
-    <h3 class="display">{{ dayFormat.format(new Date(date)).toLowerCase() }}</h3>
+    <div class="row items-center justify-between gap-md">
+      <h3 class="display">{{ dayFormat.format(new Date(date)).toLowerCase() }}</h3>
+      <div class="row gap-sm">
+        <q-btn outline square no-caps label="−" aria-label="zoom out" :disable="zoom <= 1" @click="zoomBy(0.5)" />
+        <q-btn
+          outline
+          square
+          no-caps
+          label="+"
+          aria-label="zoom in"
+          :disable="zoom >= maximumZoom"
+          @click="zoomBy(2)"
+        />
+      </div>
+    </div>
     <p v-if="isError" role="status">could not load the power readings.</p>
     <div v-else :class="{ stale: isPlaceholderData }" :aria-busy="isPending || isPlaceholderData">
-      <div class="chart" :class="{ skeleton: !chart }">
+      <div
+        ref="chartElement"
+        class="chart"
+        :class="{ skeleton: !chart, 'chart--zoomed': zoom > 1, 'chart--dragging': drag?.hasMoved }"
+        @pointermove="trackPointer"
+        @pointerdown="startDrag"
+        @pointerup="endDrag"
+        @pointercancel="endDrag"
+        @pointerleave="forgetPointer"
+      >
         <template v-if="chart">
           <span
             v-for="period in chart.activePeriods"
             :key="period.key"
             class="period active-period"
-            :style="{ left: period.left, width: period.width }"
+            :style="getSpanStyle(period)"
           />
           <span
             v-for="period in chart.offlinePeriods"
             :key="period.key"
             class="period"
             :class="`offline-period--${period.cause ?? 'unknown'}`"
-            :style="{ left: period.left, width: period.width }"
-          >
-            <q-tooltip>{{ offlineLabels[period.cause ?? 'unknown'] }}</q-tooltip>
-          </span>
+            :style="getSpanStyle(period)"
+          />
           <svg
-            :viewBox="`0 0 ${chartWidth} ${chartHeight}`"
+            :viewBox="viewBox"
             preserveAspectRatio="none"
             role="img"
             :aria-label="`power of ${labels.get(identifier)}, peaking at ${Math.round(chart.peakWatts)} watts`"
@@ -191,18 +320,37 @@ const chart = computed(() => {
             />
             <path class="average-line" :d="chart.averagePath" />
           </svg>
-          <span class="scale-label text-muted"><BasePower :watts="chart.peakWatts" /></span>
+          <span v-if="data?.readings.length" class="scale-label text-muted"
+            ><BasePower :watts="chart.peakWatts"
+          /></span>
+          <template v-if="hovered">
+            <span class="hover-rule" :style="{ left: hovered.left }" />
+            <span
+              class="hover-readout"
+              :class="{ 'hover-readout--flipped': hovered.isFlipped }"
+              :style="{ left: hovered.left }"
+            >
+              <BaseDate :value="hovered.at" mode="time" />
+              <span v-if="hovered.offlinePeriod">{{ offlineLabels[hovered.offlinePeriod.cause ?? 'unknown'] }}</span>
+              <template v-else-if="hovered.reading">
+                <span v-if="hovered.reading.averagePowerWatts !== null">
+                  average <BasePower :watts="hovered.reading.averagePowerWatts" />
+                </span>
+                <span>sampled <BasePower :watts="hovered.reading.powerWatts" /></span>
+              </template>
+              <span v-else>no reading yet</span>
+            </span>
+          </template>
         </template>
       </div>
       <div class="hours text-muted" aria-hidden="true">
-        <span v-for="hour in chart?.hours" :key="hour.fraction" :style="{ left: `${hour.fraction * 100}%` }">
+        <span v-for="hour in hours" :key="hour.key" :class="`hour--${hour.alignment}`" :style="{ left: hour.left }">
           {{ hour.label }}
         </span>
       </div>
-      <p v-if="chart && !data?.readings.length" class="text-muted">no readings this day.</p>
-      <ul v-else-if="chart" class="legend row gap-md">
-        <li><span class="swatch swatch--average" />average W</li>
-        <li><span class="swatch active-period" />in use</li>
+      <ul v-if="chart" class="legend row gap-md">
+        <li v-if="chart.averagePath"><span class="swatch swatch--average" />average W</li>
+        <li v-if="chart.activePeriods.length"><span class="swatch active-period" />in use</li>
         <li v-for="cause in chart.offlineCauses" :key="cause ?? 'unknown'">
           <span class="swatch" :class="`offline-period--${cause ?? 'unknown'}`" />{{
             offlineLabels[cause ?? 'unknown']
@@ -236,7 +384,10 @@ h3 {
 .chart {
   position: relative;
   height: 14rem;
+  overflow: hidden;
   border: 1px solid $ink;
+  touch-action: pan-y;
+  user-select: none;
 
   svg {
     position: relative;
@@ -245,6 +396,14 @@ h3 {
     height: 100%;
     pointer-events: none;
   }
+}
+
+.chart--zoomed {
+  cursor: grab;
+}
+
+.chart--dragging {
+  cursor: grabbing;
 }
 
 .period {
@@ -307,6 +466,32 @@ h3 {
   border-top: 1.5px solid $ink;
 }
 
+.hover-rule {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid $ink;
+  pointer-events: none;
+}
+
+.hover-readout {
+  position: absolute;
+  top: 0.4rem;
+  display: grid;
+  margin-left: 0.5rem;
+  padding: 6px 10px;
+  background: $ink;
+  color: $paper;
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.hover-readout--flipped {
+  margin-left: -0.5rem;
+  transform: translateX(-100%);
+}
+
 .scale-label {
   position: absolute;
   pointer-events: none;
@@ -323,15 +508,15 @@ h3 {
 
   span {
     position: absolute;
+    white-space: nowrap;
+  }
+
+  .hour--center {
     transform: translateX(-50%);
+  }
 
-    &:first-child {
-      transform: none;
-    }
-
-    &:last-child {
-      transform: translateX(-100%);
-    }
+  .hour--end {
+    transform: translateX(-100%);
   }
 }
 </style>
