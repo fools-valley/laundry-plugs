@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { keepPreviousData, useQuery } from '@tanstack/vue-query';
 import { computed, ref, useTemplateRef, watch } from 'vue';
+import { useQuasar } from 'quasar';
 import { api, type PlugStatus } from '../api/api-client';
 import { now } from '../base/now';
 import { getPlugLabels } from './plug-labels';
@@ -18,7 +19,10 @@ const dayFormat = new Intl.DateTimeFormat('en-GB', {
 });
 const hourFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Lisbon' });
 const hourMilliseconds = 60 * 60 * 1000;
+// Idle draw is a watt or two, so a smaller scale would blow standby noise up to full height.
+const minimumScaleWatts = 200;
 const maximumZoom = 32;
+const animationMilliseconds = 250;
 const maximumAutomaticZoom = 8;
 const tickStepsHours = [6, 3, 2, 1, 0.5, 0.25, 1 / 6];
 
@@ -74,11 +78,12 @@ const chart = computed(() => {
   const startsAt = Date.parse(data.value.startsAt);
   const duration = Date.parse(data.value.endsAt) - startsAt;
   const peakWatts = Math.max(
-    10,
+    0,
     ...data.value.readings.flatMap((reading) => [reading.powerWatts, reading.averagePowerWatts ?? 0])
   );
+  const scaleWatts = Math.max(minimumScaleWatts, peakWatts);
   const toX = (at: string) => ((Date.parse(at) - startsAt) / duration) * chartWidth;
-  const toY = (watts: number) => chartHeight - (watts / peakWatts) * chartHeight;
+  const toY = (watts: number) => chartHeight - (watts / scaleWatts) * chartHeight;
   function toSpan(period: { startedAt: string; endedAt: string }) {
     const start = Math.max((Date.parse(period.startedAt) - startsAt) / duration, 0);
     const end = Math.min((Date.parse(period.endedAt) - startsAt) / duration, 1);
@@ -116,38 +121,82 @@ const chart = computed(() => {
     averagePath,
     hazes,
     peakWatts,
+    scaleWatts,
     activePeriods: data.value.activePeriods.map(toSpan).filter((span) => span.isVisible),
     offlinePeriods: offlinePeriods.filter((span) => span.isVisible),
     offlineCauses: new Set(offlinePeriods.filter((span) => span.isVisible).map((span) => span.cause)),
   };
 });
 
+const $q = useQuasar();
 const zoom = ref(1);
 const viewStart = ref(0);
+const shownZoom = ref(1);
+const shownViewStart = ref(0);
 let hasZoomedAutomatically = false;
+let animationFrame: number | undefined;
+
+function clampViewStart(start: number, viewZoom: number) {
+  return Math.min(Math.max(start, 0), 1 - 1 / viewZoom);
+}
 
 function showView(nextZoom: number, center: number) {
   zoom.value = Math.min(Math.max(nextZoom, 1), maximumZoom);
-  viewStart.value = Math.min(Math.max(center - 0.5 / zoom.value, 0), 1 - 1 / zoom.value);
+  viewStart.value = clampViewStart(center - 0.5 / zoom.value, zoom.value);
 }
 
 function zoomBy(factor: number) {
   showView(zoom.value * factor, viewStart.value + 0.5 / zoom.value);
 }
 
+function moveBy(direction: number) {
+  viewStart.value = clampViewStart(viewStart.value + (direction * 0.5) / zoom.value, zoom.value);
+}
+
+function stopAnimation() {
+  if (animationFrame !== undefined) cancelAnimationFrame(animationFrame);
+  animationFrame = undefined;
+}
+
+// The view glides by its center, so zooming keeps its middle in place while it animates.
+watch([zoom, viewStart], ([targetZoom, targetStart]) => {
+  stopAnimation();
+  if (drag.value?.hasMoved || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    shownZoom.value = targetZoom;
+    shownViewStart.value = targetStart;
+    return;
+  }
+  const fromZoom = shownZoom.value;
+  const fromCenter = shownViewStart.value + 0.5 / fromZoom;
+  const targetCenter = targetStart + 0.5 / targetZoom;
+  const animationStartedAt = performance.now();
+  function step(time: number) {
+    const progress = Math.min((time - animationStartedAt) / animationMilliseconds, 1);
+    const eased = 1 - (1 - progress) ** 3;
+    shownZoom.value = fromZoom * (targetZoom / fromZoom) ** eased;
+    shownViewStart.value = clampViewStart(
+      fromCenter + (targetCenter - fromCenter) * eased - 0.5 / shownZoom.value,
+      shownZoom.value
+    );
+    animationFrame = progress < 1 ? requestAnimationFrame(step) : undefined;
+  }
+  animationFrame = requestAnimationFrame(step);
+});
+
 function toViewFraction(fraction: number) {
-  return (fraction - viewStart.value) * zoom.value;
+  return (fraction - shownViewStart.value) * shownZoom.value;
 }
 
 function getSpanStyle(span: { start: number; end: number }) {
-  return { left: `${toViewFraction(span.start) * 100}%`, width: `${(span.end - span.start) * zoom.value * 100}%` };
+  return { left: `${toViewFraction(span.start) * 100}%`, width: `${(span.end - span.start) * shownZoom.value * 100}%` };
 }
 
-// Only the first chart frames the time in use; afterwards the reader's own zoom and position stay put.
+// Only the first chart on a phone frames the time in use; desktops start with the whole day, and afterwards the
+// reader's own zoom and position stay put.
 watch(chart, (currentChart) => {
   if (hasZoomedAutomatically || !currentChart || isPlaceholderData.value) return;
   hasZoomedAutomatically = true;
-  if (!currentChart.activePeriods.length) return;
+  if (!$q.screen.lt.sm || !currentChart.activePeriods.length) return;
   const start = Math.min(...currentChart.activePeriods.map((span) => span.start));
   const end = Math.max(...currentChart.activePeriods.map((span) => span.end));
   let nextZoom = 1;
@@ -155,12 +204,12 @@ watch(chart, (currentChart) => {
   showView(nextZoom, (start + end) / 2);
 });
 
-const viewBox = computed(() => `${viewStart.value * chartWidth} 0 ${chartWidth / zoom.value} ${chartHeight}`);
+const viewBox = computed(() => `${shownViewStart.value * chartWidth} 0 ${chartWidth / shownZoom.value} ${chartHeight}`);
 
 const hours = computed(() => {
   if (!chart.value) return [];
   const { startsAt, duration } = chart.value;
-  const visibleHours = duration / hourMilliseconds / zoom.value;
+  const visibleHours = duration / hourMilliseconds / shownZoom.value;
   const stepHours = tickStepsHours.find((step) => visibleHours / step >= 4) ?? tickStepsHours.at(-1) ?? 1;
   const ticks = [];
   for (let elapsedHours = 0; elapsedHours * hourMilliseconds <= duration; elapsedHours += stepHours) {
@@ -189,10 +238,7 @@ function trackPointer(event: PointerEvent) {
     const movedPixels = event.clientX - currentDrag.clientX;
     if (Math.abs(movedPixels) > 4) currentDrag.hasMoved = true;
     if (currentDrag.hasMoved) {
-      viewStart.value = Math.min(
-        Math.max(currentDrag.viewStart - movedPixels / bounds.width / zoom.value, 0),
-        1 - 1 / zoom.value
-      );
+      viewStart.value = clampViewStart(currentDrag.viewStart - movedPixels / bounds.width / zoom.value, zoom.value);
       hoverFraction.value = undefined;
       return;
     }
@@ -202,6 +248,9 @@ function trackPointer(event: PointerEvent) {
 
 function startDrag(event: PointerEvent) {
   chartElement.value?.setPointerCapture(event.pointerId);
+  stopAnimation();
+  zoom.value = shownZoom.value;
+  viewStart.value = shownViewStart.value;
   drag.value = { pointerId: event.pointerId, clientX: event.clientX, viewStart: viewStart.value, hasMoved: false };
   trackPointer(event);
 }
@@ -219,7 +268,7 @@ function forgetPointer(event: PointerEvent) {
 const hovered = computed(() => {
   const fraction = hoverFraction.value;
   if (!chart.value || !data.value || fraction === undefined) return;
-  const at = chart.value.startsAt + (viewStart.value + fraction / zoom.value) * chart.value.duration;
+  const at = chart.value.startsAt + (shownViewStart.value + fraction / shownZoom.value) * chart.value.duration;
   const index = chart.value.readingTimes.findIndex((readingAt) => readingAt >= at);
   return {
     left: `${fraction * 100}%`,
@@ -265,6 +314,18 @@ const hovered = computed(() => {
     <div class="row items-center justify-between gap-md">
       <h3 class="display">{{ dayFormat.format(new Date(date)).toLowerCase() }}</h3>
       <div class="row gap-sm">
+        <template v-if="zoom > 1">
+          <q-btn outline square no-caps label="‹" aria-label="earlier" :disable="viewStart <= 0" @click="moveBy(-1)" />
+          <q-btn
+            outline
+            square
+            no-caps
+            label="›"
+            aria-label="later"
+            :disable="viewStart >= 1 - 1 / zoom"
+            @click="moveBy(1)"
+          />
+        </template>
         <q-btn outline square no-caps label="−" aria-label="zoom out" :disable="zoom <= 1" @click="zoomBy(0.5)" />
         <q-btn
           outline
@@ -321,7 +382,7 @@ const hovered = computed(() => {
             <path class="average-line" :d="chart.averagePath" />
           </svg>
           <span v-if="data?.readings.length" class="scale-label text-muted"
-            ><BasePower :watts="chart.peakWatts"
+            ><BasePower :watts="chart.scaleWatts"
           /></span>
           <template v-if="hovered">
             <span class="hover-rule" :style="{ left: hovered.left }" />
